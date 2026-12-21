@@ -1,0 +1,14 @@
+/build/
+/artifacts/
+/MDK-ARM/dart_down/
+/MDK-ARM/*.lst
+/MDK-ARM/*.uvguix.*
+/MDK-ARM/RTE/
+/MDK-ARM/DebugConfig/
+/.eide/*.log
+/.eide/*.lock
+/.eide/log/
+/.vscode/browse.*
+*.bak
+*.tmp
+*.ioc.bak

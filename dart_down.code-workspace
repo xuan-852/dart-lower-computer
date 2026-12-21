@@ -1,0 +1,24 @@
+{
+    "folders": [
+        { "path": "." }
+    ],
+    "settings": {
+        "C_Cpp.default.configurationProvider": "cl.eide",
+        "files.associations": {
+            "*.h": "c",
+            "*.s": "arm"
+        },
+        "files.encoding": "utf8",
+        "files.autoGuessEncoding": true,
+        "files.watcherExclude": {
+            "**/build/**": true
+        }
+    },
+    "extensions": {
+        "recommendations": [
+            "cl.eide",
+            "ms-vscode.cpptools",
+            "marus25.cortex-debug"
+        ]
+    }
+}

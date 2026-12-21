@@ -1,0 +1,25 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "EIDE: Build dart_down",
+            "type": "shell",
+            "command": "${command:eide.project.build}",
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": []
+        },
+        {
+            "label": "EIDE: Rebuild dart_down",
+            "type": "shell",
+            "command": "${command:eide.project.rebuild}",
+            "group": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "EIDE: Clean dart_down",
+            "type": "shell",
+            "command": "${command:eide.project.clean}",
+            "problemMatcher": []
+        }
+    ]
+}

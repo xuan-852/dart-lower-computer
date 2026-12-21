@@ -1,0 +1,18 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Attach dart_down (J-Link SWD)",
+            "type": "cortex-debug",
+            "request": "attach",
+            "cwd": "${workspaceFolder}",
+            "executable": "${workspaceFolder}/build/dart_down/dart_down.axf",
+            "servertype": "jlink",
+            "device": "STM32F103C6",
+            "interface": "swd",
+            "serverpath": "${userHome}/.eide/tools/jlink/JLinkGDBServerCL.exe",
+            "armToolchainPath": "${userHome}/.eide/tools/gcc_arm/bin",
+            "serverArgs": ["-speed", "1000"]
+        }
+    ]
+}
