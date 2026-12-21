@@ -13,6 +13,11 @@
 #endif
 
 #define FW_LOCK_US 2060U
+/* Temporary bench-test switch: 1 = HSI/2 * 16 (64 MHz) without X1,
+ * 0 = HSE 8 MHz * 9 (72 MHz, required for production 1 Mbit/s CAN). */
+#ifndef FW_USE_HSI
+#define FW_USE_HSI 1
+#endif
 /* PO1..3 remain high impedance pending hardware qualification. */
 #define FW_PO_MASK 0U
 
