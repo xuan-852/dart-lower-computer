@@ -52,6 +52,9 @@ TIM_HandleTypeDef htim3;
 UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
+/* Ozone: 0 = external clock, 1 = forced internal, 2 = X1 failed. */
+volatile uint32_t clock_mode;
+volatile uint32_t clock_hz;
 
 /* USER CODE END PV */
 
@@ -136,22 +139,23 @@ void SystemClock_Config(void)
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
   */
-#if FW_USE_HSI
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
-  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
-  RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+  clock_mode = FW_USE_HSI ? 1U : 0U;
+  if (!clock_mode)
+  {
+    /* Probe HSE before selecting the PLL. SYSCLK is still reset HSI. */
+    RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+    RCC_OscInitStruct.HSEState = RCC_HSE_ON;
+    RCC_OscInitStruct.HSEPredivValue = RCC_HSE_PREDIV_DIV1;
+    if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+    {
+      clock_mode = 2U;
+      __HAL_RCC_HSE_CONFIG(RCC_HSE_OFF);
+    }
+  }
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_NONE;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
-  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI_DIV2;
-  RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL16;
-#else
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
-  RCC_OscInitStruct.HSEState = RCC_HSE_ON;
-  RCC_OscInitStruct.HSEPredivValue = RCC_HSE_PREDIV_DIV1;
-  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
-  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
-  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
-  RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL9;
-#endif
+  RCC_OscInitStruct.PLL.PLLSource = clock_mode ? RCC_PLLSOURCE_HSI_DIV2 : RCC_PLLSOURCE_HSE;
+  RCC_OscInitStruct.PLL.PLLMUL = clock_mode ? RCC_PLL_MUL16 : RCC_PLL_MUL9;
   if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
   {
     Error_Handler();
@@ -170,6 +174,7 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
+  clock_hz = HAL_RCC_GetHCLKFreq();
   PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_ADC;
   PeriphClkInit.AdcClockSelection = RCC_ADCPCLK2_DIV6;
   if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
@@ -241,20 +246,12 @@ static void MX_CAN_Init(void)
 
   /* USER CODE END CAN_Init 1 */
   hcan.Instance = CAN1;
-#if FW_USE_HSI
-  /* PCLK1 = 32 MHz -> 16 TQ * 2 = 1 Mbit/s, sample point 75%, max SJW. */
+  /* APB1 = 32/36 MHz. 16/18 time quanta at prescaler 2. */
   hcan.Init.Prescaler = 2;
   hcan.Init.Mode = CAN_MODE_NORMAL;
-  hcan.Init.SyncJumpWidth = CAN_SJW_4TQ;
-  hcan.Init.TimeSeg1 = CAN_BS1_11TQ;
-  hcan.Init.TimeSeg2 = CAN_BS2_4TQ;
-#else
-  hcan.Init.Prescaler = 2;
-  hcan.Init.Mode = CAN_MODE_NORMAL;
-  hcan.Init.SyncJumpWidth = CAN_SJW_1TQ;
-  hcan.Init.TimeSeg1 = CAN_BS1_14TQ;
-  hcan.Init.TimeSeg2 = CAN_BS2_3TQ;
-#endif
+  hcan.Init.SyncJumpWidth = clock_mode ? CAN_SJW_4TQ : CAN_SJW_1TQ;
+  hcan.Init.TimeSeg1 = clock_mode ? CAN_BS1_11TQ : CAN_BS1_14TQ;
+  hcan.Init.TimeSeg2 = clock_mode ? CAN_BS2_4TQ : CAN_BS2_3TQ;
   hcan.Init.TimeTriggeredMode = DISABLE;
   hcan.Init.AutoBusOff = ENABLE;
   hcan.Init.AutoWakeUp = DISABLE;
@@ -291,11 +288,7 @@ static void MX_TIM2_Init(void)
 
   /* USER CODE END TIM2_Init 1 */
   htim2.Instance = TIM2;
-#if FW_USE_HSI
-  htim2.Init.Prescaler = 63;
-#else
-  htim2.Init.Prescaler = 71;
-#endif
+  htim2.Init.Prescaler = clock_hz / 1000000U - 1U;
   htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
   htim2.Init.Period = 19999;
   htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
@@ -367,11 +360,7 @@ static void MX_TIM3_Init(void)
 
   /* USER CODE END TIM3_Init 1 */
   htim3.Instance = TIM3;
-#if FW_USE_HSI
-  htim3.Init.Prescaler = 63;
-#else
-  htim3.Init.Prescaler = 71;
-#endif
+  htim3.Init.Prescaler = clock_hz / 1000000U - 1U;
   htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
   htim3.Init.Period = 19999;
   htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
@@ -484,7 +473,7 @@ static void MX_GPIO_Init(void)
   /*Configure GPIO pin : BOOT1_IN_Pin */
   GPIO_InitStruct.Pin = BOOT1_IN_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(BOOT1_IN_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pins : DI4_Pin DI1_Pin DI2_Pin DI3_Pin

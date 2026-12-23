@@ -5,7 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 
-CAN_HandleTypeDef hcan;
+static CAN_TypeDef registers;
+CAN_HandleTypeDef hcan = {.Instance = &registers};
 static CAN_FilterTypeDef filters[14];
 static CAN_RxHeaderTypeDef rx;
 static uint8_t payload[8];
@@ -186,6 +187,15 @@ int main(void)
     check_filter(1);
     check_rx();
     check_tx();
+    assert(can_diag.rx_rejected == 4 && can_diag.rx_expired == 1 && can_diag.rx_dropped == 5);
+    assert(can_diag.tx_submitted == sent && can_diag.abort_requests == 3);
+    registers.ESR = 0x12030004U;
+    can_bus_poll(++now);
+    can_bus_poll(++now);
+    assert(can_diag.tec == 3 && can_diag.rec == 18 && can_diag.bus_off_events == 1);
+    registers.ESR = 0;
+    can_bus_poll(++now);
+    assert(!can_diag.bus_off && can_diag.bus_off_events == 1);
     puts("PASS: CAN transport (filters, RX, TX, expiry and priority)");
     return 0;
 }

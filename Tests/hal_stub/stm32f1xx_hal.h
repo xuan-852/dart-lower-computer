@@ -5,7 +5,9 @@
 #include <stdint.h>
 
 typedef enum { HAL_OK, HAL_ERROR, HAL_BUSY } HAL_StatusTypeDef;
-typedef struct { uint32_t ErrorCode; } CAN_HandleTypeDef;
+#define CAN_ESR_BOFF 4U
+typedef struct { uint32_t ESR; } CAN_TypeDef;
+typedef struct { CAN_TypeDef *Instance; uint32_t ErrorCode; } CAN_HandleTypeDef;
 typedef struct {
     uint32_t FilterIdHigh, FilterIdLow, FilterMaskIdHigh, FilterMaskIdLow;
     uint32_t FilterFIFOAssignment, FilterBank, FilterMode, FilterScale;

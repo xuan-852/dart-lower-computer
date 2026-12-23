@@ -22,6 +22,7 @@ static TxQueue status_tx, other_tx;
 static uint32_t started[3];
 static uint16_t base_id;
 static bool online;
+volatile CanDiagnostics can_diag;
 
 uint8_t can_bus_faults(void)
 {
@@ -61,13 +62,19 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *can)
     CanFrame f;
     if (can != &hcan) return;
     if (HAL_CAN_GetRxMessage(can, CAN_RX_FIFO0, &hdr, f.data) != HAL_OK) {
+        ++can_diag.rx_dropped;
         faults = CAN_LOST;
         return;
     }
-    if (hdr.IDE != CAN_ID_STD || hdr.RTR != CAN_RTR_DATA || hdr.DLC != 8U) return;
+    if (hdr.IDE != CAN_ID_STD || hdr.RTR != CAN_RTR_DATA || hdr.DLC != 8U) {
+        ++can_diag.rx_rejected;
+        return;
+    }
+    ++can_diag.rx_frames;
     const uint8_t head = rx_head;
     const uint8_t next = (uint8_t)((head + 1U) % RX_COUNT);
     if (next == rx_tail) {
+        ++can_diag.rx_dropped;
         faults = CAN_LOST;
         return;
     }
@@ -80,7 +87,10 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *can)
 
 void HAL_CAN_ErrorCallback(CAN_HandleTypeDef *can)
 {
-    if (can == &hcan) faults = CAN_LOST;
+    if (can == &hcan) {
+        ++can_diag.hal_errors;
+        faults = CAN_LOST;
+    }
 }
 
 bool can_bus_read(CanFrame *frame, uint32_t now)
@@ -97,6 +107,7 @@ bool can_bus_read(CanFrame *frame, uint32_t now)
         rx_tail = (uint8_t)((tail + 1U) % RX_COUNT);
         if (age < RX_MAX_MS) return true;
         /* A stalled foreground must not replay old enable commands. */
+        ++can_diag.rx_expired;
         faults = CAN_LOST;
     }
     return false;
@@ -106,6 +117,7 @@ bool fw_can_send(const CanFrame *frame)
 {
     TxQueue *q = frame->id == base_id + 2U ? &status_tx : &other_tx;
     if (!online || q->count == TX_COUNT) {
+        ++can_diag.tx_dropped;
         faults = CAN_LOST;
         return false;
     }
@@ -119,6 +131,16 @@ bool fw_can_send(const CanFrame *frame)
 void can_bus_poll(uint32_t now)
 {
     if (!online) return;
+    const uint32_t esr = hcan.Instance->ESR;
+    const uint8_t off = (esr & CAN_ESR_BOFF) != 0U;
+    if (off && !can_diag.bus_off) {
+        ++can_diag.bus_off_events;
+        faults = CAN_LOST;
+    }
+    can_diag.bus_off = off;
+    can_diag.esr = esr;
+    can_diag.tec = (uint8_t)(esr >> 16);
+    can_diag.rec = (uint8_t)(esr >> 24);
     /* An unplugged bus cannot ACK. Do not leave stale states retransmitting
      * indefinitely or flush an old stream of switch edges on reconnect. */
     for (unsigned i = 0; i < 3; ++i) {
@@ -126,6 +148,7 @@ void can_bus_poll(uint32_t now)
         if (now - started[i] >= TX_MAX_MS && HAL_CAN_IsTxMessagePending(&hcan, bit)) {
             (void)HAL_CAN_AbortTxRequest(&hcan, bit);
             started[i] = now;
+            ++can_diag.abort_requests;
             faults = CAN_LOST;
         }
     }
@@ -143,13 +166,16 @@ void can_bus_poll(uint32_t now)
             hdr.RTR = CAN_RTR_DATA;
             hdr.DLC = 8;
             if (HAL_CAN_AddTxMessage(&hcan, &hdr, slot->frame.data, &mailbox) != HAL_OK) {
+                ++can_diag.tx_errors;
                 faults = CAN_LOST;
                 break;
             }
+            ++can_diag.tx_submitted;
             for (unsigned i = 0; i < 3; ++i) {
                 if (mailbox == (1UL << i)) started[i] = slot->time;
             }
         } else {
+            ++can_diag.tx_dropped;
             faults = CAN_LOST;
         }
         q->head = (uint8_t)((q->head + 1U) % TX_COUNT);

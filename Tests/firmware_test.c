@@ -11,7 +11,7 @@ CAN_HandleTypeDef hcan;
 static uint32_t now;
 static unsigned starts, samples, pending, status_count;
 static bool serial_enabled, locked_before_start, observed_disable;
-static CanFrame command[2], report;
+static CanFrame command[2], report, extended, capability;
 static BoardOutputs outputs;
 static BoardInputs inputs;
 
@@ -55,8 +55,13 @@ bool fw_can_send(const CanFrame *f)
 {
     if (starts < 2) return false;
     if (f->id == 0x302) {
+        if (status_count) assert(f->data[3] == (uint8_t)(report.data[3] + 1));
         report = *f;
         ++status_count;
+    } else if (f->id == 0x306) {
+        extended = *f;
+    } else if (f->id == 0x30B) {
+        capability = *f;
     }
     return true;
 }
@@ -70,6 +75,57 @@ static void advance(uint32_t count)
         firmware_poll();
         assert(before == samples); /* Exactly one sample per tick. */
     }
+}
+
+static void issue(CanFrame frame)
+{
+    command[0] = frame;
+    pending = 1;
+    firmware_poll();
+    assert(!pending);
+}
+
+static void host_sequence(void)
+{
+    const unsigned before = status_count;
+    const uint32_t received = bench.rx_301;
+    for (unsigned i = 0; i < 300; ++i) {
+        const uint8_t seq = (uint8_t)i;
+        issue((CanFrame){0x301, {1, seq}});
+        if (i % 50U == 0) {
+            issue((CanFrame){0x30A, {1, 1}});
+            assert(capability.id == 0x30B && capability.data[7] == 1);
+        }
+        if (i % 10U == 0) issue((CanFrame){0x305, {seq, 1, 1}});
+        inputs.levels = 7;
+        advance(10);
+        assert(report.data[2] == seq && !report.data[1] && !outputs.pwm_us[0]);
+        assert(outputs.led == ((now / 500U) & 1U));
+    }
+    assert(status_count == before + 300 && bench.rx_301 == received + 300);
+    assert(bench.last_seq == 43 && bench.enabled && bench.can_started);
+    assert(extended.id == 0x306 && extended.data[4] == 0x11 && extended.data[5] == 7);
+    inputs.switches = 0;
+    advance(4);
+    for (unsigned i = 0; i < 5; ++i) {
+        const uint32_t edges = bench.di_edges[i];
+        inputs.switches = (uint8_t)(1U << i);
+        advance(4);
+        assert(report.data[0] == inputs.switches);
+        inputs.switches = 0;
+        advance(4);
+        assert(!report.data[0] && bench.di_edges[i] == edges + 2);
+    }
+    issue((CanFrame){0x301, {1, 44}});
+    advance(299);
+    assert(bench.enabled);
+    advance(1);
+    assert(!bench.enabled && outputs.pwm_us[0] == FW_LOCK_US);
+    advance(200);
+    assert(report.data[1] == 1 && report.data[2] == 44);
+    issue((CanFrame){0x301, {1, 45}});
+    advance(10);
+    assert(bench.enabled && !report.data[1] && report.data[2] == 45);
 }
 
 int main(void)
@@ -100,6 +156,8 @@ int main(void)
     assert(!serial_enabled && outputs.pwm_us[0] == FW_LOCK_US);
     advance(6);
     assert(report.data[1] == 1 && report.data[2] == 25);
+    host_sequence();
+    puts("PASS: bench host (300 frames, wrap, subscription, 5 DI, stop/resume)");
     puts("PASS: scheduler (CAN retry, sample cadence, queued disable, timeout)");
     return 0;
 }
