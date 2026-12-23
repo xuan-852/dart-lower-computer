@@ -1,302 +1,423 @@
 #include "protocol.h"
+#include "profile_internal.h"
+#include "io.h"
 #include <string.h>
 
-/* The low nibble identifies a message within this node's 16-ID block. */
 enum {
-    CONTROL = 1, STATUS, PWM_3_5, PWM_6_8, BOARD_IO, BOARD_STATUS,
-    ANALOG, UART_TX, UART_RX, SUBSCRIBE, CAPABILITIES
+    SYSTEM,
+    CONFIG,
+    WRITE,
+    GROUP0,
+    GROUP1,
+    GROUP2,
+    SERIAL,
+    QUERY,
+    STATUS,
+    ACK,
+    LEVELS,
+    EDGE,
+    ANALOG,
+    SERIAL_RX,
+    INFO,
+    DIAG
 };
-enum {
-    SUB_STATUS = 1, SUB_ADC = 2, SUB_UART = 4,
-    UART_TX_DROP = 0x10, CAN_DROP = 0x40,
-    CONTROL_TIMEOUT_MS = 300, SUBSCRIPTION_MS = 1000,
-    STATUS_MS = 10, EXTENDED_MS = 50, UART_GAP_MS = 10, DEBOUNCE_MS = 3,
-    PWM_MIN_US = 500, PWM_MAX_US = 2500, MODE_ADC = 4
-};
+enum { HEARTBEAT, HELLO, BEGIN, COMMIT, CANCEL, RELEASE, ARM };
 
 typedef struct {
-    uint32_t updated_ms;
-    uint8_t ack;
-    bool active;
-} Extension;
-
+    Profile active, pending;
+    Outputs out;
+    uint32_t heartbeat_ms, written[PIN_COUNT], status_ms, diag_ms, uart_ms;
+    uint16_t session;
+    uint8_t last_system[8], last_config[8], count, expected, timers;
+    uint8_t error, allowed, stream_seq[7], seen, heartbeat, uart_seq;
+    bool editing, enabled, timeout;
+    Link link;
+} Device;
 typedef struct {
-    BoardOutputs requested;
-    Extension ext[3];                  /* PWM3-5, PWM6-8, GPIO */
-    uint16_t base;
-    uint8_t node, po_mask, faults;
-    bool enabled, timed_out;
-    uint8_t ack, heartbeat;
-    uint32_t control_ms, status_ms;
+    uint16_t raw, logic, candidate, valid;
+    uint32_t changed[PIN_COUNT], sampled, report, adc_ms[4], event_ms;
+    uint8_t period, adc_period[4], seq, adc_seq[4], event_seq, budget;
+    bool first, immediate;
+} Sampling;
 
-    uint32_t sample_ms, changed_ms[5];
-    uint8_t candidate, switches;
+static Device s;
+static Sampling input;
+static uint32_t lost_events;
+static uint8_t faults;
 
-    uint8_t subscriptions, adc_seq, uart_seq;
-    uint32_t subscribed_ms, extended_ms, uart_tx_ms, uart_rx_ms;
-} Protocol;
-
-static Protocol state;
-
-static uint16_t read_le(const uint8_t *src)
+static bool emit(uint8_t id, CanFrame *f)
 {
-    return (uint16_t)(src[0] | ((uint16_t)src[1] << 8));
+    f->id = (uint16_t)(FW_BASE + id);
+    return fw_can_send(f);
 }
 
-static void write_le(uint8_t *dst, uint16_t value)
+static void ack(const uint8_t *d, bool sys, enum Result result)
 {
-    dst[0] = (uint8_t)value;
-    dst[1] = (uint8_t)(value >> 8);
+    if (result) s.error = (uint8_t)result;
+    CanFrame f = {0,
+                  {sys ? (uint8_t)(0x80U + d[2]) : d[0], d[1], sys ? 255U : d[2], d[3],
+                   (uint8_t)result, 0, 0, 0}};
+    put16(f.data + 6, sys ? get16(d + 4) : s.session);
+    emit(ACK, &f);
 }
 
-static bool zeros_from(const uint8_t *data, unsigned start)
+static bool forward(uint8_t seq, uint8_t last)
 {
-    for (unsigned i = start; i < 8; ++i) {
-        if (data[i] != 0) return false;
+    uint8_t diff = (uint8_t)(seq - last);
+    return diff && diff < 128;
+}
+
+static void stop(void)
+{
+    s.enabled = false;
+    s.allowed = 0;
+    s.out = (Outputs){0};
+}
+
+static void schedule(uint32_t now)
+{
+    memset(&input, 0, sizeof input);
+    input.first = true;
+    input.report = now;
+    for (unsigned i = 0; i < PIN_COUNT; ++i) {
+        const Pin *p = &s.active.pin[i];
+        if (p->mode != DIGITAL_IN) continue;
+        input.valid |= pin_bit(i);
+        if (p->flags & 16U) input.immediate = true;
+        if (p->period && (!input.period || p->period < input.period)) input.period = p->period;
     }
-    return true;
+    for (unsigned i = 0; i < ADC_COUNT; ++i) {
+        const Pin *p = &s.active.pin[adc_pin(i)];
+        uint8_t *period = &input.adc_period[i / 3];
+        input.adc_ms[i / 3] = now;
+        if (p->mode == ADC_IN && (!*period || p->period < *period)) *period = p->period;
+    }
 }
 
-/* One emission after a late poll, without moving the original phase. */
-static bool due(uint32_t now, uint32_t *last, uint32_t period)
+static void reset(uint32_t now)
 {
-    const uint32_t elapsed = now - *last;
-    if (elapsed < period) return false;
-    *last += elapsed - elapsed % period;
-    return true;
+    const Link link = s.link;
+    memset(&s, 0, sizeof s);
+    s.link = link;
+    s.active = blank(0);
+    s.status_ms = s.diag_ms = s.heartbeat_ms = now;
+    schedule(now);
+    (void)io_configure(&s.active);
 }
 
-static uint16_t pulse(const uint8_t *src, bool zero_disables)
+void proto_init(uint32_t now)
 {
-    uint16_t us = read_le(src);
-    if (zero_disables && us == 0) return 0;
-    if (us < PWM_MIN_US) return PWM_MIN_US;
-    if (us > PWM_MAX_US) return PWM_MAX_US;
-    return us;
+    s.link = (Link){0};
+    faults = 0;
+    lost_events = 0;
+    reset(now);
 }
 
-static bool send(CanFrame *frame, unsigned type)
-{
-    frame->id = (uint16_t)(state.base + type);
-    if (fw_can_send(frame)) return true;
-    state.faults |= CAN_DROP;
-    return false;
-}
+const Profile *proto_profile(void) { return &s.active; }
+const Outputs *proto_outputs(void) { return &s.out; }
+bool proto_enabled(void) { return s.enabled; }
 
-static void lock_outputs(void)
-{
-    state.enabled = false;
-    memset(&state.requested, 0, sizeof(state.requested));
-    state.requested.pwm_us[0] = FW_LOCK_US;
-    for (unsigned i = 0; i < 3; ++i) state.ext[i].active = false;
-}
-
-void proto_init(uint8_t node, uint8_t po_mask, uint32_t now)
-{
-    memset(&state, 0, sizeof(state));
-    state.node = (uint8_t)(node & 0x0fU);
-    state.base = (uint16_t)(0x300U + 0x10U * state.node);
-    state.po_mask = (uint8_t)(po_mask & 3U); /* PO3 belongs to local safety. */
-    state.control_ms = now;
-    state.status_ms = now;
-    state.sample_ms = now - 1U;
-    state.uart_tx_ms = now - UART_GAP_MS;
-    state.uart_rx_ms = now - UART_GAP_MS;
-    lock_outputs();
-}
-
-const BoardOutputs *proto_outputs(void) { return &state.requested; }
-bool proto_enabled(void) { return state.enabled; }
-bool proto_uart_subscribed(void) { return (state.subscriptions & SUB_UART) != 0; }
-
-/* Check before accepting a frame too. Resuming after a missed deadline must
- * never revive previously latched auxiliary outputs, even between polls. */
 static void expire(uint32_t now)
 {
-    BoardOutputs *out = &state.requested;
-    if (!state.timed_out && now - state.control_ms >= CONTROL_TIMEOUT_MS) {
-        lock_outputs();
-        state.timed_out = true;
+    if (s.session && (s.link.bus_off || now - s.heartbeat_ms >= TIMEOUT_MS)) {
+        stop();
+        s.timeout = true;
+        s.editing = false;
     }
-    for (unsigned group = 0; group < 3; ++group) {
-        Extension *ext = &state.ext[group];
-        if (!ext->active || now - ext->updated_ms < CONTROL_TIMEOUT_MS) continue;
-        ext->active = false;
-        if (group < 2) {
-            memset(&out->pwm_us[2 + 3 * group], 0, 3 * sizeof(uint16_t));
-        } else {
-            out->mode[0] = out->mode[1] = out->led = out->po = 0;
-        }
-    }
-    if (state.subscriptions && now - state.subscribed_ms >= SUBSCRIPTION_MS) {
-        state.subscriptions = 0;
+    for (unsigned i = 0; i < PIN_COUNT; ++i) {
+        if (now - s.written[i] >= TIMEOUT_MS) s.out.drive &= (uint16_t)~pin_bit(i);
     }
 }
 
-static void accept_control(const uint8_t *data, uint32_t now)
+static enum Result system_command(const uint8_t *d, uint32_t now)
 {
-    if ((data[0] & 0xfcU) || !zeros_from(data, 6)) return;
-    state.ack = data[1]; /* Sequence number is diagnostic, not a validity gate. */
-    state.control_ms = now;
-    if (!(data[0] & 1U)) {
-        lock_outputs(); /* A disable frame cannot clear a latched timeout. */
-        return;
+    const uint16_t session = get16(d + 4);
+    const uint8_t flags = d[0], op = d[2], v = d[3], arg = d[6];
+    if (flags & 2U) {
+        stop();
+        return OK;
     }
-    state.enabled = true;
-    state.timed_out = false;
-    state.requested.pwm_us[0] = (data[0] & 2U) ? pulse(data + 2, false) : 0;
-    state.requested.pwm_us[1] = pulse(data + 4, true);
-}
-
-static void accept_extension(unsigned group, const uint8_t *data, uint32_t now)
-{
-    BoardOutputs *out = &state.requested;
-    if (group < 2) {
-        if (data[1] != 0) return;
-        for (unsigned i = 0; i < 3; ++i) {
-            out->pwm_us[2 + 3 * group + i] = pulse(data + 2 + 2 * i, true);
-        }
+    if (!session || flags > 1 || op > ARM || d[7]) return INVALID;
+    if (op != ARM && op != HEARTBEAT && (flags || (op != BEGIN && arg))) return INVALID;
+    if (op == HELLO) {
+        if (v) return INVALID;
+        if (s.session == session) return OK;
+        reset(now);
+        s.session = session;
     } else {
-        if (data[1] > MODE_ADC || data[2] > MODE_ADC || data[3] > 1 ||
-            (data[4] & ~state.po_mask) || !zeros_from(data, 5)) return;
-        out->mode[0] = data[1];
-        out->mode[1] = data[2];
-        out->led = data[3];
-        out->po = data[4];
+        if (s.session != session) return SESSION;
+        if (!memcmp(s.last_system, d, 8)) {
+            if ((op == ARM && !s.enabled) || (op == BEGIN && !s.editing)) return WRONG_STATE;
+            return OK;
+        }
+        if (!forward(d[1], s.last_system[1])) return INVALID;
+        switch (op) {
+        case BEGIN:
+            if (!v || v == s.active.version) return VERSION;
+            if (arg > 64) return INVALID;
+            s.timeout = false;
+            stop();
+            s.pending = blank(v);
+            s.editing = true;
+            s.count = s.timers = 0;
+            s.expected = arg;
+            break;
+        case COMMIT: {
+            if (!s.editing || v != s.pending.version) return VERSION;
+            if (s.count != s.expected) return INCOMPLETE;
+            enum Result r = validate(&s.pending);
+            if (r) return r;
+            if (!io_configure(&s.pending)) {
+                s.active = blank(0);
+                (void)io_configure(&s.active);
+                s.editing = false;
+                schedule(now);
+                return HARDWARE;
+            }
+            s.active = s.pending;
+            s.editing = false;
+            s.seen = 0;
+            s.timeout = false;
+            schedule(now);
+            break;
+        }
+        case CANCEL:
+            if (!s.editing || v != s.pending.version) return VERSION;
+            s.editing = false;
+            break;
+        case RELEASE:
+            reset(now);
+            return OK;
+        case HEARTBEAT:
+        case ARM:
+            if (!flags) stop();
+            if (v != (s.editing ? s.pending.version : s.active.version)) return VERSION;
+            if (flags) {
+                if (!v || s.editing || s.link.bus_off || (!s.enabled && op != ARM))
+                    return WRONG_STATE;
+                for (unsigned i = 0; i < PWM_COUNT; ++i) {
+                    if ((arg & pin_bit(i)) && s.active.pin[i].mode != PWM_OUT) return CONFLICT;
+                }
+                s.enabled = true;
+                s.timeout = false;
+                s.out.drive &= (uint16_t)~(s.allowed & ~arg);
+                s.allowed = arg;
+            } else if (op == ARM || arg)
+                return INVALID;
+            else
+                s.timeout = false;
+            break;
+        default:
+            return INVALID;
+        }
     }
-    state.ext[group].ack = data[0];
-    state.ext[group].updated_ms = now;
-    state.ext[group].active = true;
+    memcpy(s.last_system, d, 8);
+    s.heartbeat_ms = now;
+    return OK;
 }
 
-static void accept_subscription(const uint8_t *data, uint32_t now)
+static enum Result configure(const uint8_t *d)
 {
-    CanFrame f = {0};
-    if ((data[1] & 0xf8U) || !zeros_from(data, 2)) return;
-    if (!state.subscriptions) state.extended_ms = now;
-    state.subscriptions = data[1];
-    state.subscribed_ms = now;
-    f.data[0] = data[0];
-    f.data[1] = 1; /* v1.0 */
-    f.data[3] = state.node;
-    f.data[4] = state.po_mask ? 0x3fU : 0x2fU;
-    f.data[5] = 0xffU;
-    f.data[6] = state.po_mask;
-    f.data[7] = state.subscriptions;
-    send(&f, CAPABILITIES);
+    if (!s.session) return SESSION;
+    if (!s.editing) return WRONG_STATE;
+    if (d[3] != s.pending.version) return VERSION;
+    if (s.count && !memcmp(s.last_config, d, 8)) return OK;
+    if (d[1] != s.count + 1U || s.count >= s.expected) return INCOMPLETE;
+    enum Result r = edit(&s.pending, d, &s.timers);
+    if (!r) {
+        ++s.count;
+        memcpy(s.last_config, d, 8);
+    }
+    return r;
 }
 
-static void accept_uart(const uint8_t *data, uint32_t now)
+static void drive(unsigned i, uint16_t value, uint32_t now)
 {
-    const uint8_t size = data[1];
-    if (size == 0 || size > 6 || !zeros_from(data, 2U + size)) return;
-    if (now - state.uart_tx_ms < UART_GAP_MS) return;
-    state.uart_tx_ms = now;
-    if (!fw_uart_write(data + 2, size)) state.faults |= UART_TX_DROP;
+    s.out.drive |= pin_bit(i);
+    s.out.value[i] = value;
+    s.written[i] = now;
 }
 
-void proto_receive(const CanFrame *frame, uint32_t now)
+static enum Result control(unsigned id, const uint8_t *d, uint32_t now)
 {
-    const unsigned type = (unsigned)frame->id - state.base;
+    if (!s.enabled) return WRONG_STATE;
+    if (d[1] != s.active.version) return VERSION;
+    if ((s.seen & pin_bit(id)) && !forward(d[0], s.stream_seq[id])) return INVALID;
+    if (id == WRITE) {
+        if (get16(d + 6) != s.session) return SESSION;
+        const uint16_t mask = get16(d + 2), levels = get16(d + 4);
+        for (unsigned i = 0; i < PIN_COUNT; ++i)
+            if ((mask & pin_bit(i)) && s.active.pin[i].mode != DIGITAL_OUT) return CONFLICT;
+        for (unsigned i = 0; i < PIN_COUNT; ++i)
+            if (mask & pin_bit(i)) drive(i, (levels & pin_bit(i)) ? 1U : 0U, now);
+    } else if (id == SERIAL) {
+        if (!s.active.baud || !d[2] || d[2] > 5) return INVALID;
+        if (!fw_uart_write(d + 3, d[2])) return HARDWARE;
+    } else {
+        unsigned base = 3U * (id - GROUP0);
+        for (unsigned k = 0; k < 3; ++k) {
+            unsigned i = base + k;
+            uint16_t value = get16(d + 2 + 2 * k);
+            if (!(s.allowed & pin_bit(i))) {
+                if (value) return CONFLICT;
+                continue;
+            }
+            const Pin *p = &s.active.pin[i];
+            if (value < p->low || value > p->high) return INVALID;
+        }
+        for (unsigned k = 0; k < 3; ++k)
+            if (s.allowed & pin_bit(base + k)) drive(base + k, get16(d + 2 + 2 * k), now);
+    }
+    s.stream_seq[id] = d[0];
+    s.seen |= (uint8_t)pin_bit(id);
+    return OK;
+}
+
+static void query(const uint8_t *d)
+{
+    const unsigned i = d[2];
+    CanFrame f = {0, {d[0], d[1], d[2], s.active.version}};
+    uint8_t *p = f.data + 4;
+    if (d[0] == 1 && i < PIN_COUNT) {
+        p[0] = s.active.pin[i].mode;
+        p[1] = s.active.pin[i].option;
+        put16(p + 2, capabilities(i));
+    } else if (d[0] == 2 && i < 2) {
+        put32(p, timer_period(s.active.hz[i]));
+    } else if (d[0] == 3 && i < PIN_COUNT) {
+        put16(p, s.out.value[i]);
+        p[2] = (s.out.drive & pin_bit(i)) != 0;
+    } else if (d[0] == 4) {
+        p[0] = 2;
+        p[2] = FW_NODE_ID;
+        p[3] = PIN_COUNT;
+    } else
+        return;
+    emit(INFO, &f);
+}
+
+void proto_receive(const CanFrame *f, uint32_t now)
+{
+    unsigned id = f->id - FW_BASE;
+    if (id > QUERY) return;
     expire(now);
-    if (type == CONTROL) {
-        accept_control(frame->data, now);
-    } else if (type == SUBSCRIBE) {
-        accept_subscription(frame->data, now);
-    } else if (state.enabled) {
-        if (type >= PWM_3_5 && type <= BOARD_IO) {
-            accept_extension(type - PWM_3_5, frame->data, now);
-        } else if (type == UART_TX) {
-            accept_uart(frame->data, now);
+    const uint8_t *d = f->data;
+    enum Result r = OK;
+    if (id == SYSTEM) {
+        r = system_command(d, now);
+        if (d[2] || r || (d[0] & 2U)) ack(d, true, r);
+    } else if (id == CONFIG) {
+        ack(d, false, configure(d));
+    } else if (id == QUERY) {
+        query(d);
+    } else {
+        r = control(id, d, now);
+        if (r) s.error = (uint8_t)r;
+    }
+}
+
+static void sample(uint32_t now, uint16_t raw)
+{
+    const bool gap = now - input.sampled > 1U;
+    input.sampled = now;
+    input.raw = raw & input.valid;
+    if (now - input.event_ms >= 10U) {
+        input.event_ms = now;
+        input.budget = 0;
+    }
+    for (unsigned i = 0; i < PIN_COUNT; ++i) {
+        const uint16_t bit = pin_bit(i);
+        if (!(input.valid & bit)) continue;
+        const Pin *p = &s.active.pin[i];
+        const bool high = ((raw & bit) != 0) != ((p->flags & 1U) != 0);
+        if (input.first) {
+            if (high) input.logic |= bit;
+            input.candidate = input.logic;
+            continue;
         }
-    }
-}
-
-/* One candidate timer per input. A sampling gap cannot count as stable time. */
-static bool sample_switches(uint8_t raw, uint32_t now)
-{
-    uint8_t before = state.switches;
-    bool gap = now - state.sample_ms > 1U;
-    if (state.sample_ms == now) return false;
-    state.sample_ms = now;
-    for (unsigned ch = 0; ch < 5; ++ch) {
-        const uint8_t bit = (uint8_t)(1U << ch);
-        if (gap || ((raw ^ state.candidate) & bit)) {
-            state.changed_ms[ch] = now;
-        } else if (((raw ^ before) & bit) && now - state.changed_ms[ch] >= DEBOUNCE_MS) {
-            state.switches ^= bit;
+        if (gap || high != ((input.candidate & bit) != 0)) {
+            input.changed[i] = now;
+            input.candidate = (uint16_t)((input.candidate & (uint16_t)~bit) | (high ? bit : 0U));
         }
+        if (high == ((input.logic & bit) != 0) || now - input.changed[i] < p->debounce) continue;
+        input.logic ^= bit;
+        if (!(p->flags & (high ? 2U : 4U))) continue;
+        CanFrame f = {0, {(uint8_t)i, high, input.event_seq++, s.active.version}};
+        put32(f.data + 4, now * 1000U);
+        if (input.budget >= 8 || !emit(EDGE, &f))
+            ++lost_events;
+        else
+            ++input.budget;
     }
-    state.candidate = raw;
-    return before != state.switches;
+    input.first = false;
+    if (input.immediate || (input.period && now - input.report >= input.period)) {
+        input.immediate = false;
+        input.report = now;
+        CanFrame f = {0};
+        put16(f.data, input.raw);
+        put16(f.data + 2, input.logic);
+        put16(f.data + 4, input.valid);
+        f.data[6] = input.seq++;
+        f.data[7] = s.active.version;
+        emit(LEVELS, &f);
+    }
 }
 
-static void send_status(const BoardInputs *in)
+static void analog(uint32_t now, const Inputs *in)
 {
-    CanFrame f = {0};
-    f.data[0] = state.switches;
-    f.data[1] = state.timed_out ? 1U : 0U;
-    f.data[2] = state.ack;
-    f.data[3] = state.heartbeat;
-    write_le(f.data + 4, in->pwm_us[0]);
-    if (send(&f, STATUS)) ++state.heartbeat;
-}
-
-static void send_board_status(const BoardInputs *in)
-{
-    CanFrame f = {0};
-    f.data[7] = (uint8_t)(state.faults | (state.enabled ? 1U : 0U));
-    for (unsigned i = 0; i < 3; ++i) {
-        f.data[i] = state.ext[i].ack;
-        if (state.ext[i].active) f.data[7] |= (uint8_t)(2U << i);
-    }
-    for (unsigned i = 0; i < 8; ++i) {
-        if (in->pwm_us[i]) f.data[3] |= (uint8_t)(1U << i);
-    }
-    f.data[5] = in->levels & 0x0cU;
-    for (unsigned i = 0; i < 2; ++i) {
-        const uint8_t mode = state.requested.mode[i];
-        f.data[4] |= (uint8_t)(mode << (4 * i));
-        if (mode > 0 && mode < MODE_ADC) f.data[5] |= in->levels & (uint8_t)(1U << i);
-    }
-    f.data[6] = state.requested.po;
-    send(&f, BOARD_STATUS);
-}
-
-static void send_analog(const BoardInputs *in)
-{
-    CanFrame f = {0};
-    f.data[0] = state.adc_seq;
-    for (unsigned i = 0; i < 2; ++i) {
-        const uint8_t bit = (uint8_t)(1U << i);
-        if (state.requested.mode[i] == MODE_ADC && (in->adc_valid & bit)) {
-            f.data[1] |= bit;
-            write_le(f.data + 2 + 2 * i, in->adc[i] & 0x0fffU);
+    for (unsigned g = 0; g < 4; ++g) {
+        if (!input.adc_period[g] || now - input.adc_ms[g] < input.adc_period[g]) continue;
+        input.adc_ms[g] = now;
+        CanFrame f = {0, {(uint8_t)g, input.adc_seq[g]++}};
+        for (unsigned k = 0; k < 3; ++k) {
+            unsigned i = g * 3 + k;
+            uint16_t value = UINT16_MAX;
+            if (i < ADC_COUNT && s.active.pin[adc_pin(i)].mode == ADC_IN) value = in->adc[i];
+            put16(f.data + 2 + 2 * k, value);
         }
+        emit(ANALOG, &f);
     }
-    if (send(&f, ANALOG)) ++state.adc_seq;
 }
 
-static void forward_uart(uint32_t now)
+void proto_tick(const Inputs *in, const Link *link, uint32_t now)
 {
-    CanFrame f = {0};
-    if (now - state.uart_rx_ms < UART_GAP_MS) return;
-    f.data[1] = fw_uart_read(f.data + 2, now);
-    if (f.data[1] == 0) return;
-    state.uart_rx_ms = now;
-    f.data[0] = state.uart_seq++; /* A dropped fragment leaves a visible gap. */
-    send(&f, UART_RX);
-}
-
-void proto_tick(const BoardInputs *in, uint32_t now)
-{
+    if (link->bus_off_events != s.link.bus_off_events && s.session) {
+        stop();
+        s.timeout = true;
+        s.editing = false;
+    }
+    s.link = *link;
     expire(now);
-    state.faults = (uint8_t)(state.faults | (in->faults & 0x70U));
-    if (sample_switches(in->switches, now)) send_status(in);
-    if (due(now, &state.status_ms, STATUS_MS)) send_status(in);
-    if (state.subscriptions && due(now, &state.extended_ms, EXTENDED_MS)) {
-        if (state.subscriptions & SUB_STATUS) send_board_status(in);
-        if (state.subscriptions & SUB_ADC) send_analog(in);
+    faults |= in->faults;
+    if (now - s.status_ms >= 20U) {
+        s.status_ms = now;
+        uint8_t flags =
+            (uint8_t)((s.session ? 1U : 0U) | (s.active.version ? 2U : 0U) | (s.enabled ? 4U : 0U) |
+                      (s.timeout ? 8U : 0U) | (s.editing ? 16U : 0U) | ((faults & 64U) ? 32U : 0U) |
+                      (lost_events ? 64U : 0U) | ((faults & 48U) ? 128U : 0U));
+        CanFrame f = {
+            0,
+            {flags, s.last_system[1], s.heartbeat++, s.active.version, 0, 0, s.error, link->mhz}};
+        put16(f.data + 4, s.session);
+        emit(STATUS, &f);
     }
-    if (proto_uart_subscribed()) forward_uart(now);
+    if (now - s.diag_ms >= 100U) {
+        s.diag_ms = now;
+        CanFrame f = {0,
+                      {link->tec, link->rec, (uint8_t)link->bus_off_events, (uint8_t)lost_events, 0,
+                       0, (uint8_t)(faults & 48U), s.error}};
+        put16(f.data + 4, s.out.drive);
+        emit(DIAG, &f);
+    }
+    sample(now, in->raw);
+    analog(now, in);
+    if (s.active.baud && now - s.uart_ms >= 5U) {
+        s.uart_ms = now;
+        CanFrame f = {0};
+        f.data[1] = fw_uart_read(f.data + 2, now);
+        if (f.data[1]) {
+            f.data[0] = s.uart_seq++;
+            emit(SERIAL_RX, &f);
+        }
+    }
 }

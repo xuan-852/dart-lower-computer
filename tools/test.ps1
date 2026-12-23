@@ -7,7 +7,7 @@ try {
     $suites = [ordered]@{
         protocol = @('App/protocol.c', 'Tests/protocol_test.c')
         can_bus  = @('Bsp/can_bus.c', 'Tests/can_bus_test.c')
-        firmware = @('App/firmware.c', 'App/protocol.c', 'Tests/firmware_test.c')
+        firmware = @('App/firmware.c', 'App/protocol.c', 'Bsp/pwm.c', 'Tests/firmware_test.c')
     }
     foreach ($key in $suites.Keys) {
         $sources = $suites[$key]

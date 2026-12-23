@@ -1,163 +1,138 @@
-/* Run the real scheduler and protocol together, with a simulated board. */
+#include "main.h"
+#include "pwm.h"
 #include "firmware.h"
 #include "io.h"
 #include "can_bus.h"
-#include "stm32f1xx_hal.h"
 #include <assert.h>
 #include <stdio.h>
-#include <string.h>
 
 CAN_HandleTypeDef hcan;
+volatile uint32_t clock_hz;
+volatile CanDiagnostics can_diag;
 static uint32_t now;
-static unsigned starts, samples, pending, status_count;
-static bool serial_enabled, locked_before_start, observed_disable;
-static CanFrame command[2], report, extended, capability;
-static BoardOutputs outputs;
-static BoardInputs inputs;
+static unsigned starts, samples, queued, acks;
+static CanFrame rx[8];
+static Outputs actual;
+static int led;
+static bool saw_stop;
 
 uint32_t HAL_GetTick(void) { return now; }
-HAL_StatusTypeDef HAL_CAN_Init(CAN_HandleTypeDef *handle)
+uint32_t HAL_RCC_GetHCLKFreq(void) { return 72000000; }
+void HAL_GPIO_WritePin(int port, int pin, int state)
 {
-    assert(handle == &hcan);
+    assert(!port && pin);
+    led = state;
+}
+HAL_StatusTypeDef HAL_CAN_Init(CAN_HandleTypeDef *can)
+{
+    assert(can == &hcan);
     return HAL_OK;
 }
-
-void io_init(void) { }
-void io_read(BoardInputs *in) { *in = inputs; ++samples; }
-void io_apply(const BoardOutputs *out) { outputs = *out; }
-void io_serial_poll(bool enabled, bool subscribed, uint32_t tick)
+void io_init(void) {}
+bool io_configure(const Profile *p)
 {
-    assert(tick == now && !subscribed);
-    if (serial_enabled && !enabled) observed_disable = true;
-    serial_enabled = enabled;
+    (void)p;
+    return true;
 }
-bool fw_uart_write(const uint8_t *d, uint8_t len) { (void)d; (void)len; return true; }
-uint8_t fw_uart_read(uint8_t *d, uint32_t tick) { (void)d; (void)tick; return 0; }
-
+void io_read(Inputs *in)
+{
+    *in = (Inputs){0};
+    ++samples;
+}
+void io_apply(const Profile *profile, const Outputs *o)
+{
+    (void)profile;
+    if (actual.drive && !o->drive) saw_stop = true;
+    actual = *o;
+}
+void io_serial_poll(bool enabled, bool want, uint32_t t) { assert(!enabled && !want && t == now); }
+bool fw_uart_write(const uint8_t *d, uint8_t len)
+{
+    (void)d;
+    (void)len;
+    return true;
+}
+uint8_t fw_uart_read(uint8_t *d, uint32_t t)
+{
+    (void)d;
+    (void)t;
+    return 0;
+}
 bool can_bus_start(uint8_t node)
 {
     assert(node == FW_NODE_ID);
-    locked_before_start = outputs.pwm_us[0] == FW_LOCK_US;
-    return ++starts > 1U; /* No CAN at power-up. */
+    return ++starts > 1;
 }
-bool can_bus_read(CanFrame *f, uint32_t tick)
+bool can_bus_read(CanFrame *f, uint32_t t)
 {
-    assert(tick == now);
-    if (!pending) return false;
-    *f = command[0];
-    command[0] = command[1];
-    --pending;
+    assert(t == now);
+    if (!queued) return false;
+    *f = rx[--queued];
     return true;
 }
-void can_bus_poll(uint32_t tick) { assert(tick == now); }
+void can_bus_poll(uint32_t t) { assert(t == now); }
 uint8_t can_bus_faults(void) { return 0; }
 bool fw_can_send(const CanFrame *f)
 {
-    if (starts < 2) return false;
-    if (f->id == 0x302) {
-        if (status_count) assert(f->data[3] == (uint8_t)(report.data[3] + 1));
-        report = *f;
-        ++status_count;
-    } else if (f->id == 0x306) {
-        extended = *f;
-    } else if (f->id == 0x30B) {
-        capability = *f;
+    if (f->id == FW_BASE + 9) {
+        assert(!f->data[4]);
+        ++acks;
     }
     return true;
 }
-
-static void advance(uint32_t count)
+static void run(unsigned ticks)
 {
-    for (uint32_t i = 0; i < count; ++i) {
+    while (ticks--) {
         ++now;
         firmware_poll();
-        const unsigned before = samples;
+        unsigned before = samples;
         firmware_poll();
-        assert(before == samples); /* Exactly one sample per tick. */
+        assert(before == samples);
     }
 }
-
-static void issue(CanFrame frame)
+TIM_TypeDef test_timers[2];
+static void pwm_test(void)
 {
-    command[0] = frame;
-    pending = 1;
-    firmware_poll();
-    assert(!pending);
+    Profile profile = {.hz = {50, 20000}};
+    Pin config = {.mode = PWM_OUT};
+    pwm_configure(&profile);
+    assert(TIM2->PSC == 71 && TIM2->ARR == 19999 && TIM3->ARR == 49);
+    pwm_write(0, &config, 32768, true);
+    pwm_write(1, &config, 65535, true);
+    pwm_write(7, &config, 0, true);
+    assert(TIM2->CCR1 == 10000 && TIM2->CCR2 == 20000 && TIM2->CCER == 17);
+    assert(TIM3->CCR4 == 0 && TIM3->CCER == 4096);
+    pwm_write(0, &config, 0, false);
+    assert(TIM2->CCR1 == 0 && TIM2->CCR2 == 20000 && TIM2->CCER == 16);
+    assert((TIM2->CCMR1 & 2056) == 2056);
+    config.option = 1;
+    config.flags = 1;
+    pwm_write(0, &config, 1200, true);
+    assert(TIM2->CCR1 == 1200 && TIM2->CCER == 19);
 }
-
-static void host_sequence(void)
-{
-    const unsigned before = status_count;
-    const uint32_t received = bench.rx_301;
-    for (unsigned i = 0; i < 300; ++i) {
-        const uint8_t seq = (uint8_t)i;
-        issue((CanFrame){0x301, {1, seq}});
-        if (i % 50U == 0) {
-            issue((CanFrame){0x30A, {1, 1}});
-            assert(capability.id == 0x30B && capability.data[7] == 1);
-        }
-        if (i % 10U == 0) issue((CanFrame){0x305, {seq, 1, 1}});
-        inputs.levels = 7;
-        advance(10);
-        assert(report.data[2] == seq && !report.data[1] && !outputs.pwm_us[0]);
-        assert(outputs.led == ((now / 500U) & 1U));
-    }
-    assert(status_count == before + 300 && bench.rx_301 == received + 300);
-    assert(bench.last_seq == 43 && bench.enabled && bench.can_started);
-    assert(extended.id == 0x306 && extended.data[4] == 0x11 && extended.data[5] == 7);
-    inputs.switches = 0;
-    advance(4);
-    for (unsigned i = 0; i < 5; ++i) {
-        const uint32_t edges = bench.di_edges[i];
-        inputs.switches = (uint8_t)(1U << i);
-        advance(4);
-        assert(report.data[0] == inputs.switches);
-        inputs.switches = 0;
-        advance(4);
-        assert(!report.data[0] && bench.di_edges[i] == edges + 2);
-    }
-    issue((CanFrame){0x301, {1, 44}});
-    advance(299);
-    assert(bench.enabled);
-    advance(1);
-    assert(!bench.enabled && outputs.pwm_us[0] == FW_LOCK_US);
-    advance(200);
-    assert(report.data[1] == 1 && report.data[2] == 44);
-    issue((CanFrame){0x301, {1, 45}});
-    advance(10);
-    assert(bench.enabled && !report.data[1] && report.data[2] == 45);
-}
-
 int main(void)
 {
+    pwm_test();
+    now = UINT32_MAX - 560U;
     firmware_init();
-    assert(locked_before_start && !serial_enabled);
+    run(499);
+    assert(starts == 1 && !actual.drive && clock_hz == 72000000);
+    run(2);
+    assert(starts == 2 && bench.can_started);
+    rx[5] = (CanFrame){FW_BASE, {0, 1, 1, 0, 1}};
+    rx[4] = (CanFrame){FW_BASE, {0, 2, 2, 1, 1, 0, 1}};
+    rx[3] = (CanFrame){FW_BASE + 1, {3, 1, 9, 1}};
+    rx[2] = (CanFrame){FW_BASE, {0, 3, 3, 1, 1}};
+    rx[1] = (CanFrame){FW_BASE, {1, 4, 6, 1, 1}};
+    rx[0] = (CanFrame){FW_BASE + 2, {0, 1, 0, 2, 0, 2, 1}};
+    queued = 6;
     firmware_poll();
-    advance(499);
-    assert(starts == 1 && outputs.pwm_us[0] == FW_LOCK_US);
-    advance(11);
-    assert(starts == 2 && status_count == 1 && report.data[1] == 1);
-    command[0] = (CanFrame){0x301, {1, 23}};
-    pending = 1;
-    firmware_poll();
-    assert(serial_enabled && outputs.pwm_us[0] == 0);
-    inputs.switches = 0x12;
-    advance(4);
-    assert(status_count == 2 && report.data[0] == 0x12 && report.data[1] == 0);
-    assert(report.data[2] == 23);
-    command[0] = (CanFrame){0x301, {0, 24}};
-    command[1] = (CanFrame){0x301, {1, 25}};
-    pending = 2;
-    firmware_poll();
-    assert(observed_disable && serial_enabled && !pending);
-    advance(299);
-    assert(outputs.pwm_us[0] == 0);
-    advance(1);
-    assert(!serial_enabled && outputs.pwm_us[0] == FW_LOCK_US);
-    advance(6);
-    assert(report.data[1] == 1 && report.data[2] == 25);
-    host_sequence();
-    puts("PASS: bench host (300 frames, wrap, subscription, 5 DI, stop/resume)");
-    puts("PASS: scheduler (CAN retry, sample cadence, queued disable, timeout)");
-    return 0;
+    assert(acks == 5 && bench.enabled && bench.received == 6 && actual.drive == 512);
+    run(299);
+    assert(actual.drive);
+    run(1);
+    assert(!actual.drive && !bench.enabled && saw_stop);
+    run(260);
+    assert(led == 1 && bench.samples == samples);
+    puts("PASS: V2 firmware scheduler, CAN startup retry, tick wrap, disable and LED");
 }

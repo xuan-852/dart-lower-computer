@@ -2,79 +2,66 @@
 #include "protocol.h"
 #include "can_bus.h"
 #include "io.h"
-#include "stm32f1xx_hal.h"
+#include "main.h"
 
 extern CAN_HandleTypeDef hcan;
-
+extern volatile uint32_t clock_hz;
 volatile BenchState bench;
-static uint32_t last_sample;
-static uint32_t can_attempt;
-static bool can_ready;
+static uint32_t last_sample, attempt;
+static bool started;
 
-/* All protocol transitions and outputs have one owner. IRQs only move bytes
- * or frames. Apply a disable even when a later enable is already queued. */
-static void commit(uint32_t now)
+static void apply(uint32_t now)
 {
-    BoardOutputs out = *proto_outputs();
-    /* LED1 is reserved for heartbeat on this branch, even during timeout. */
-    out.led = (uint8_t)((now / 500U) & 1U);
-    io_apply(&out);
+    const Profile *p = proto_profile();
+    const Outputs *out = proto_outputs();
+    io_apply(p, out);
+    io_serial_poll(proto_enabled() && p->baud, p->baud != 0U, now);
+    bench.version = p->version;
     bench.enabled = proto_enabled();
-    io_serial_poll(proto_enabled(), proto_uart_subscribed(), now);
+    bench.drive = out->drive;
 }
 
 void firmware_init(void)
 {
-    bench = (BenchState){0};
-    io_init(); /* Start lock pulses independently of the CAN transceiver. */
-    const uint32_t now = HAL_GetTick();
-    proto_init(FW_NODE_ID, FW_PO_MASK, now);
-    commit(now);
-    last_sample = now - 1U;
-    can_attempt = now;
-    can_ready = can_bus_start(FW_NODE_ID);
+    clock_hz = HAL_RCC_GetHCLKFreq();
+    io_init();
+    attempt = HAL_GetTick();
+    proto_init(attempt);
+    last_sample = attempt - 1U;
+    started = can_bus_start(FW_NODE_ID);
 }
 
 void firmware_poll(void)
 {
-    const uint32_t now = HAL_GetTick();
+    uint32_t now = HAL_GetTick();
     if (now != last_sample) {
-        BoardInputs inputs;
         last_sample = now;
-        io_read(&inputs);
-        if (bench.samples) {
-            const unsigned changed = bench.di_active ^ inputs.switches;
-            for (unsigned i = 0; i < 5; ++i) {
-                if (changed & (1U << i)) ++bench.di_edges[i];
-            }
-        }
-        bench.di_active = inputs.switches;
-        bench.levels = inputs.levels;
-        bench.can_started = can_ready;
+        Inputs in;
+        io_read(&in);
+        in.faults |= can_bus_faults();
+        const Link link = {can_diag.tec, can_diag.rec, (uint8_t)(clock_hz / 1000000U),
+                           can_diag.bus_off_events, can_diag.bus_off != 0};
+        proto_tick(&in, &link, now);
+        apply(now);
+        bench.raw = in.raw;
+        bench.can_started = started;
         ++bench.samples;
-        inputs.faults |= can_bus_faults();
-        proto_tick(&inputs, now);
-        commit(now);
+        HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin,
+                          (now / 500U) & 1U ? GPIO_PIN_SET : GPIO_PIN_RESET);
     }
-
-    if (!can_ready) {
-        /* A missing recessive bus may time out HAL_CAN_Start at power-up. */
-        if (now - can_attempt >= 500U) {
-            can_attempt = now;
-            can_ready = HAL_CAN_Init(&hcan) == HAL_OK && can_bus_start(FW_NODE_ID);
+    if (!started) {
+        if (now - attempt >= 500U) {
+            attempt = now;
+            started = HAL_CAN_Init(&hcan) == HAL_OK && can_bus_start(FW_NODE_ID);
         }
         return;
     }
-
-    CanFrame frame;
-    for (unsigned i = 0; i < 8U && can_bus_read(&frame, now); ++i) {
-        if (frame.id == 0x301U + FW_NODE_ID * 16U) {
-            ++bench.rx_301; /* Transport count, before application validation. */
-            bench.last_seq = frame.data[1];
-            bench.last_301_ms = now;
-        }
-        proto_receive(&frame, now);
-        commit(now);
+    CanFrame f;
+    for (unsigned i = 0; i < 8 && can_bus_read(&f, now); ++i) {
+        ++bench.received;
+        proto_receive(&f, now);
+        apply(now);
+        now = HAL_GetTick();
     }
     can_bus_poll(now);
 }

@@ -33,11 +33,11 @@ bool can_bus_start(uint8_t node)
 {
     /* Two exact 32-bit matches per bank. STDID starts at bit 21,
      * IDE and RTR are both zero. There is no wildcard for adjacent IDs. */
-    static const uint8_t ids[][2] = {{1, 3}, {4, 5}, {8, 10}};
+    static const uint8_t ids[][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}};
     CAN_FilterTypeDef f = {0};
     online = false;
     if (node > 15U) return false;
-    base_id = (uint16_t)(0x300U + 16U * node);
+    base_id = (uint16_t)(0x400U + 16U * node);
     f.FilterMode = CAN_FILTERMODE_IDLIST;
     f.FilterScale = CAN_FILTERSCALE_32BIT;
     f.FilterFIFOAssignment = CAN_FILTER_FIFO0;
@@ -115,7 +115,7 @@ bool can_bus_read(CanFrame *frame, uint32_t now)
 
 bool fw_can_send(const CanFrame *frame)
 {
-    TxQueue *q = frame->id == base_id + 2U ? &status_tx : &other_tx;
+    TxQueue *q = (frame->id == base_id + 8U || frame->id == base_id + 9U) ? &status_tx : &other_tx;
     if (!online || q->count == TX_COUNT) {
         ++can_diag.tx_dropped;
         faults = CAN_LOST;

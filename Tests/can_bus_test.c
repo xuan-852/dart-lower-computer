@@ -87,7 +87,7 @@ HAL_StatusTypeDef HAL_CAN_AbortTxRequest(CAN_HandleTypeDef *can, uint32_t mask)
 static void check_filter(uint8_t node)
 {
     unsigned matched = 0;
-    const uint32_t base = 0x300U + 16U * node;
+    const uint32_t base = 0x400U + 16U * node;
     for (unsigned i = 0; i < 14; ++i) {
         const CAN_FilterTypeDef *f = &filters[i];
         if (!f->FilterActivation) continue;
@@ -102,13 +102,13 @@ static void check_filter(uint8_t node)
             matched |= 1U << ((codes[j] >> 5) & 15U);
         }
     }
-    assert(matched == 0x053aU); /* 1, 3, 4, 5, 8, A */
+    assert(matched == 0x00ffU); /* 0..7 */
 }
 
 /* Bypass hardware filtering deliberately to exercise the ISR checks. */
 static void inject(uint32_t ide, uint32_t rtr, uint32_t dlc, uint8_t tag)
 {
-    rx = (CAN_RxHeaderTypeDef){.StdId = 0x311, .IDE = ide, .RTR = rtr, .DLC = dlc};
+    rx = (CAN_RxHeaderTypeDef){.StdId = 0x411, .IDE = ide, .RTR = rtr, .DLC = dlc};
     payload[0] = tag;
     payload[7] = (uint8_t)(tag + 1U);
     rx_count = 1;
@@ -129,7 +129,7 @@ static void check_rx(void)
     assert(!can_bus_read(&frame, now - 1)); /* SysTick after snapshot. */
     now += 9;
     assert(can_bus_read(&frame, now));
-    assert(frame.id == 0x311 && frame.data[0] == 5 && frame.data[7] == 6);
+    assert(frame.id == 0x411 && frame.data[0] == 5 && frame.data[7] == 6);
     assert(!can_bus_read(&frame, now) && !can_bus_faults());
     inject(0, 0, 8, 6);
     now += 10;
@@ -152,9 +152,9 @@ static void check_tx(void)
 {
     /* Saturate the low-priority queue. The status queue must remain usable. */
     now = UINT32_MAX - 10U;
-    for (uint8_t i = 0; i < 8; ++i) assert(enqueue(0x319, i));
-    assert(!enqueue(0x319, 8));
-    assert(enqueue(0x312, 12) && enqueue(0x312, 13));
+    for (uint8_t i = 0; i < 8; ++i) assert(enqueue(0x41a, i));
+    assert(!enqueue(0x41a, 8));
+    assert(enqueue(0x418, 12) && enqueue(0x418, 13));
     can_bus_poll(now - 1U);
     assert(!sent);
     busy = true;
@@ -163,17 +163,17 @@ static void check_tx(void)
     busy = false;
     can_bus_poll(now);
     assert(sent == 3 && pending == 7);
-    assert(tx[0].id == 0x312 && tx[0].data[0] == 12);
-    assert(tx[1].id == 0x312 && tx[1].data[0] == 13);
-    assert(tx[2].id == 0x319 && tx[2].data[0] == 0);
+    assert(tx[0].id == 0x418 && tx[0].data[0] == 12);
+    assert(tx[1].id == 0x418 && tx[1].data[0] == 13);
+    assert(tx[2].id == 0x41a && tx[2].data[0] == 0);
     now += 19;
-    assert(enqueue(0x312, 14));
+    assert(enqueue(0x418, 14));
     can_bus_poll(now);
     assert(sent == 3 && !aborted);
     ++now;
     can_bus_poll(now); /* Abort stale mailboxes, prune old queue, send fresh status. */
     assert(aborted == 7 && sent == 4 && pending == 1);
-    assert(tx[3].id == 0x312 && tx[3].data[0] == 14);
+    assert(tx[3].id == 0x418 && tx[3].data[0] == 14);
     pending = 0; /* Successful hardware completion. */
     can_bus_poll(++now);
     assert(sent == 4 && can_bus_faults() == 0x40);

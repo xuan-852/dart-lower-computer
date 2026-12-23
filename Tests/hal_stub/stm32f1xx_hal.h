@@ -48,4 +48,21 @@ HAL_StatusTypeDef HAL_CAN_AbortTxRequest(CAN_HandleTypeDef *, uint32_t);
 void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *);
 void HAL_CAN_ErrorCallback(CAN_HandleTypeDef *);
 
+
+/* Minimal timer registers for the board PWM arithmetic tests. */
+typedef struct {
+    volatile uint32_t CR1,CCER,PSC,ARR,CCR1,CCR2,CCR3,CCR4,CCMR1,CCMR2,EGR,SR;
+} TIM_TypeDef;
+extern TIM_TypeDef test_timers[2];
+#define TIM2 (&test_timers[0])
+#define TIM3 (&test_timers[1])
+#define TIM_CR1_ARPE 128U
+#define TIM_CR1_CEN 1U
+#define TIM_CCMR1_OC1PE 8U
+#define TIM_CCMR1_OC2PE 2048U
+#define TIM_CCMR2_OC3PE 8U
+#define TIM_CCMR2_OC4PE 2048U
+#define TIM_EGR_UG 1U
+uint32_t HAL_RCC_GetHCLKFreq(void);
+
 #endif
