@@ -1,20 +1,58 @@
-# CanIoBoard V2 · STM32F103C6T6 通用 CAN 外设板
+# CanIoBoard V2 · STM32F103C6T6 通用 CAN 下位机
 
-[上位机对接文档和逐帧示例](CAN_V2.md) · [板级文件](板级文件/Board_1.epro2)
+**2026-12-24 · 已完成与上位机的 CAN 联调，可作为外设测试下位机使用。** 固件通过 CAN 接收引脚配置和控制指令，回传数字输入、边沿事件、ADC 采样及设备状态。更换传感器或调整 PWM 用途时，可在硬件支持的范围内重新配置，无需重新烧录。
 
-该分支使用 V2，节点 0 收 0x400–0x407、发 0x408–0x40F。Classic CAN，标准帧，1 Mbit/s，DLC 8。V1 固件及联调步骤保留在 test/board-bringup 分支，旧版协议和 PDF 仅供查线参考。上位机无需改动 LibRMCS 或 USB 板卡固件。
+[CAN V2 协议及逐帧示例](CAN_V2.md) · [板级文件](板级文件/Board_1.epro2) · [Keil 工程](MDK-ARM/dart_down.uvprojx) · [EIDE 工作区](dart_down.code-workspace)
 
-## 首次运行
+## 编译与烧录
 
-1. 断开执行器及旧跳线，核对独立供电、CAN_H/L、共地和总线终端。确认收发器正常供电。供电排针与信号脚分开管理，软件高阻不能切断负载电源。
-2. 用 Keil 打开 [dart_down.uvprojx](MDK-ARM/dart_down.uvprojx) 或 EIDE 打开 [工作区](dart_down.code-workspace)，全量重建。目标是 STM32F103C6T6，AC6，SWD。启动由 Core/Src/main.c 负责，优先使用板载 8 MHz 晶振。CubeMX 重新生成后复核时钟、CAN 重映射、定时器及工程源文件。
-3. 本机构建可用 artifacts/v2/can-io-board.hex 和同名 AXF。构建产物不进入 Git。启动后 LED1 每 500 ms 翻转，先收 408 和 40F，随后按协议文档验证 PB14。配置仅保存在 RAM。上电不主动输出任何舵机锁定脉冲。
-4. Ozone 观察 clock_hz、bench 和 can_diag。bench.raw 是原始 GPIO 寄存器快照，结合 40A 的 valid 使用。bench.drive 是已请求驱动的脚，can_diag.tx_submitted 仅代表进入发送邮箱。用对端时间戳和示波器独立确认收发及 PWM 波形。
-5. 分别验证单组停发、系统停发、重新使能、取消配置、复位重连、ADC 已知电压和 UART 回环。首次测试将负载保持断开。应用层超时依赖主循环运行，调试暂停或 CPU 故障时不保证撤销输出。需要外部失效保护的设备应独立设置保护。
+1. 断开执行器和旧跳线，核对板卡供电、CAN 收发器供电、CAN_H/L、共地和总线终端。首次验证保持空载。
+2. 使用 Keil MDK 和 Arm Compiler 6 全量重建目标 `dart_down`，确认芯片为 STM32F103C6T6。使用 J-Link 通过 SWD 下载。Keil 生成的 `MDK-ARM/dart_down/dart_down.hex` 用于烧录，同目录的 `dart_down.axf` 可供 Ozone 调试。构建产物不随仓库分发。
+3. 复位后 LED1 每 500 ms 翻转一次。默认使用 8 MHz 外部晶振，系统时钟 72 MHz。Ozone 中 `clock_mode=0` 表示外部晶振正常，`1` 表示强制使用内部时钟，`2` 表示外部晶振启动失败后回退。内部时钟路径为 64 MHz。
+4. 确认 `bench.samples` 持续增加、`bench.can_started=1`，再从总线对端检查下表中的周期帧。LED 闪烁只能确认主循环在运行。
 
-## 模块与测试
+## 空载验收
 
-- App/fw_port.h 管理节点和引脚数据模型。App/profile_internal.h 执行配置能力检查。App/protocol.c 管理会话、事务、超时、上报及控制。App/firmware.c 负责前台调度。
-- Bsp/can_bus.c 管理 bxCAN 硬件过滤与收发队列。Bsp/io.c 管理物理引脚与 ADC。Bsp/pwm.c 管理两组 PWM。Bsp/serial.c 使用 USART1 中断收发。
-- 在 PowerShell 运行 `powershell -NoProfile -ExecutionPolicy Bypass -File tools/test.ps1`。需要 GCC。测试使用模拟硬件，不能替代板级验证。
-- 首版边沿事件是毫秒轮询，短于采样周期的脉冲可能漏采。串口仅适合低吞吐分片。系统不承诺各引脚同时切换，重配期间输出会中断。
+默认节点为 0，使用 Classic CAN 2.0A 标准数据帧，1 Mbit/s，DLC 8，小端序。下行 ID 为 `0x400–0x407`，上行 ID 为 `0x408–0x40F`。多板共用总线时，在 [fw_port.h](App/fw_port.h) 中为每块板设置不同的 `FW_NODE_ID`（0–15），重新编译并检查 ID 冲突。旧版 `0x301/0x302` 协议与 V2 不兼容。
+
+| 检查项 | 操作和预期结果 |
+|---|---|
+| 上电 | 无需先发配置。应收到 `0x408` 系统状态约 50 Hz、`0x40F` 诊断约 10 Hz。上电不主动输出舵机脉冲。 |
+| 数字输入 | 按[最短联调流程](CAN_V2.md#最短联调流程)仅将 PB14 配置为上拉、取反输入。确认 `0x40A` 的 `valid=0x0200` 后，将 PB14 接 GND 再释放。按下时 bit9 的原始值为 0、逻辑值为 1，释放时相反。双边沿模式下检查 `0x40B`。 |
+| PWM | 按[空载 PWM 示例](CAN_V2.md#空载-pwm-示例)配置 PA0，用示波器检查 50 Hz、约 50% 占空比。保持心跳，仅停发 `0x403` 超过 300 ms，确认该组输出释放。 |
+| 通信超时 | 停发系统心跳达到 300 ms 后，检查 `0x408` 的超时位和 `0x40F` 的输出驱动掩码。恢复输出需要重新 ARM 并发送新控制值。 |
+
+上述项目可用于每次换板或升级固件后的复测。ADC 精度、UART 回环和各路 PWM 波形需按实际接线单独验证。
+
+## 外设资源
+
+协议中的 Pin 编号对应位图位号。每个引脚同时只能使用一种模式。
+
+| Pin | MCU 引脚（按编号排列） | 可用功能 |
+|---|---|---|
+| 0–3 | PA0、PA1、PA2、PA3 | 数字输入/输出、TIM2 PWM、ADC IN0–3 |
+| 4–7 | PA6、PA7、PB0、PB1 | 数字输入/输出、TIM3 PWM、ADC IN6–9 |
+| 8 | PB2 / BOOT1 | 仅数字输入 |
+| 9–13 | PB14、PB15、PB6、PB13、PB7 | 数字输入/输出 |
+| 14–15 | PA4、PA5 | 数字输入/输出、ADC IN4–5 |
+
+- 同一定时器的四路 PWM 共用频率，各路可独立设置占空比或脉宽。PA9/PA10 用于 USART1，适合低吞吐分片传输。
+- 数字输入按 1 ms 轮询，短脉冲可能漏采。边沿时间戳以微秒表示，采样精度仍为毫秒级。
+- PA8 用作 LED1 心跳，CAN、SWD、晶振和 PO 电源控制脚保留。PC13–PC15 默认高阻。
+
+## 配置和失效行为
+
+- 全部配置保存在 RAM，复位后需重新下发。按 `HELLO → BEGIN → 配置项 → COMMIT` 建立会话，每步等待 `0x409` 成功应答。只读采集可使用禁用输出的心跳，需要输出时再 ARM。
+- BEGIN 会撤销现有输出。重配时提交完整配置表，未列出的引脚会释放。建议每 10 ms 发送一次系统心跳，控制帧以 50–100 Hz 刷新。保持心跳不能替代各 PWM 组和各数字输出脚的独立续期。
+- **信号高阻不等于负载断电。** 换线前停用输出并断开负载供电。接地开关必须先移除，才能将同一引脚改作推挽输出或 PWM。应用层超时依赖主循环运行，调试暂停或 CPU 故障时需依靠独立硬件保护。
+- `bench.raw` 是原始电平快照，需结合 `0x40A.valid` 判断输入是否有效。`bench.drive` 和 `0x40E` 反映软件驱动状态，实际波形以仪器测量为准。`can_diag.tx_submitted` 仅表示报文进入发送邮箱。
+
+## 维护与回归
+
+[App](App) 负责配置校验、会话、协议和主循环调度，[Bsp](Bsp) 负责 CAN、GPIO、ADC、PWM 和串口。使用 [CubeMX 工程](dart_down.ioc) 重新生成代码后，复核时钟回退、CAN 位时序与重映射、定时器和引脚默认状态。保持 `firmware_poll()` 连续运行，避免在主循环中插入阻塞延时。
+
+安装 GCC 后，在仓库根目录运行以下 PowerShell 命令，检查协议、CAN 传输和固件调度。测试使用模拟硬件。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/test.ps1
+```
